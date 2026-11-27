@@ -1082,31 +1082,56 @@ void ContactConstraintManager::GetContactsFromCache(ContactAllocator &ioContactA
 	// 2 R sin(theta/2), allowing deep penetration before a cached manifold
 	// refreshes. Bound the whole shape in either body's frame; taking the
 	// smaller of these two valid bounds also handles large static floors.
+	const float pos_delta_sq = (delta_position - old_delta_position).LengthSq();
+	const float rot_vec_sq = (delta_rotation * old_delta_rotation.Conjugated()).GetXYZ().LengthSq();
+	const bool stationary_pair = pos_delta_sq <= 1.0e-12f && rot_vec_sq <= 1.0e-12f;
+	float rotation_motion = 0.0f;
+	float bounded_motion = 0.0f;
 	const float allowed_motion = min(mPhysicsSettings.mBodyPairCacheMaxPointMotion,
 		body1->IsSensor() || body2->IsSensor()? cDefaultCollisionTolerance
 			: min(mPhysicsSettings.mPenetrationSlop,mPhysicsSettings.mSpeculativeContactDistance));
-	const auto radius = [](const Body &body) {
-		const AABox bounds = body.GetShape()->GetLocalBounds();
-		return Vec3::sMax(bounds.mMin.Abs(),bounds.mMax.Abs()).Length();
-	};
-	const float rotation_motion = 2.0f * (delta_rotation * old_delta_rotation.Conjugated()).GetXYZ().Length();
-	const float motion_in_1 = (delta_position-old_delta_position).Length() + radius(*body2)*rotation_motion;
-	const float motion_in_2 = (delta_rotation.Conjugated()*delta_position-old_delta_rotation.Conjugated()*old_delta_position).Length()
-		+ radius(*body1)*rotation_motion;
-	if (min(motion_in_1,motion_in_2) > allowed_motion)
-		return;
-
-	// Point/line contacts do not provide a two-dimensional support patch.
-	// Under relative motion their material witnesses and cached normal may
-	// follow a rolling surface instead of the current contact geometry.
-	// Broad patches retain the existing bounded-manifold approximation.
-	if (input_cbp.mFirstCachedManifold != ManifoldMap::cInvalidHandle
-		&& (delta_position != old_delta_position
-			|| delta_rotation.EnsureWPositive().GetXYZ() != old_delta_rotation.GetXYZ()))
+	if (!stationary_pair)
 	{
+		const auto radius = [](const Body &body) {
+			const AABox bounds = body.GetShape()->GetLocalBounds();
+			return Vec3::sMax(bounds.mMin.Abs(),bounds.mMax.Abs()).Length();
+		};
+		rotation_motion = 2.0f * sqrt(rot_vec_sq);
+		const float motion_in_1 = sqrt(pos_delta_sq) + radius(*body2)*rotation_motion;
+		const float motion_in_2 = (delta_rotation.Conjugated()*delta_position-old_delta_rotation.Conjugated()*old_delta_position).Length()
+			+ radius(*body1)*rotation_motion;
+		bounded_motion = min(motion_in_1, motion_in_2);
+		if (bounded_motion > allowed_motion)
+			return;
+	}
+
+	// Point/line contacts on curved shapes do not provide a two-dimensional
+	// support patch: under relative motion their material witnesses and cached
+	// normal may follow a rolling surface instead of the current geometry.
+	// Flat-faced polyhedra (Box / ConvexHull) resting along a non-degenerate
+	// 2-point edge contact do not roll across curved surfaces under tiny
+	// settling jitter, while >= 3-point patches retain bounded-area validation.
+	if (!stationary_pair && input_cbp.mFirstCachedManifold != ManifoldMap::cInvalidHandle)
+	{
+		const auto is_flat_polyhedron = [](const Body &body) {
+			const EShapeSubType sub_type = body.GetShape()->GetSubType();
+			return sub_type == EShapeSubType::Box || sub_type == EShapeSubType::ConvexHull;
+		};
+		const bool flat_edge_eligible = rotation_motion <= 2.0e-3f && is_flat_polyhedron(*body1) && is_flat_polyhedron(*body2);
 		for (uint32 handle = input_cbp.mFirstCachedManifold; handle != ManifoldMap::cInvalidHandle; )
 		{
 			const CachedManifold &manifold = mReadCache->FromHandle(handle)->GetValue();
+			if (manifold.mNumContactPoints == 2 && flat_edge_eligible)
+			{
+				const Vec3 edge1 = Vec3::sLoadFloat3Unsafe(manifold.mContactPoints[1].mPosition1)
+					- Vec3::sLoadFloat3Unsafe(manifold.mContactPoints[0].mPosition1);
+				const Vec3 edge2 = Vec3::sLoadFloat3Unsafe(manifold.mContactPoints[1].mPosition2)
+					- Vec3::sLoadFloat3Unsafe(manifold.mContactPoints[0].mPosition2);
+				if (min(edge1.LengthSq(), edge2.LengthSq()) <= 1.0e-6f)
+					return;
+				handle = manifold.mNextWithSameBodyPair;
+				continue;
+			}
 			if (manifold.mNumContactPoints < 3)
 				return;
 			const Vec3 normal2 = Vec3::sLoadFloat3Unsafe(manifold.mContactNormal);
