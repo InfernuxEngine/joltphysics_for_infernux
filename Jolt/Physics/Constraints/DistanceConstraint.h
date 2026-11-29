@@ -5,6 +5,7 @@
 #pragma once
 
 #include <Jolt/Physics/Constraints/TwoBodyConstraint.h>
+#include <Jolt/Physics/Constraints/ConstraintPart/ConstraintReaction.h>
 #include <Jolt/Physics/Constraints/ConstraintPart/AxisConstraintPart.h>
 
 JPH_NAMESPACE_BEGIN
@@ -85,7 +86,25 @@ public:
 	///@name Get Lagrange multiplier from last physics update (the linear impulse applied to satisfy the constraint)
 	inline float				GetTotalLambdaPosition() const								{ return mAxisConstraint.GetTotalLambda(); }
 
+	/// Optional velocity reaction samples. See ConstraintReaction for frame, units and capture lifetime.
+	void						SetReactionCaptureEnabled(bool inEnabled)					{ ConstraintReaction::SetEnabled(mReaction, inEnabled); }
+	Vec3						GetTotalLinearImpulse() const								{ CaptureReaction(); return mReaction? mReaction->mLinearImpulse : Vec3::sZero(); }
+	Vec3						GetTotalAngularImpulse() const								{ CaptureReaction(); return mReaction? mReaction->mAngularImpulse : Vec3::sZero(); }
+
+	/// Return a new velocity-substep sample once. A false return leaves both outputs unchanged.
+	bool						TakeReactionSample(Vec3 &outLinearImpulse, Vec3 &outAngularImpulse)
+	{
+		if (!mReaction || !mReaction->mFresh)
+			return false;
+		CaptureReaction();
+		return mReaction->Take(outLinearImpulse, outAngularImpulse);
+	}
+	void						DiscardReactionSample()									{ if (mReaction) mReaction->Discard(); }
+
 private:
+	void						CaptureReaction() const;
+	std::unique_ptr<ConstraintReaction> mReaction;
+
 	// Internal helper function to calculate the values below
 	void						CalculateConstraintProperties(float inDeltaTime);
 

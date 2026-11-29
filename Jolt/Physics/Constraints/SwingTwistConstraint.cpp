@@ -197,8 +197,23 @@ void SwingTwistConstraint::SetTargetOrientationCS(QuatArg inOrientation)
 		mTargetOrientation = inOrientation;
 }
 
+void SwingTwistConstraint::CaptureReaction() const
+{
+	if (!mReaction || !mReaction->mPending)
+		return;
+	auto &reaction = *mReaction;
+	reaction.mPending = false;
+	reaction.mLinearImpulse = mPointConstraintPart.GetTotalLambda();
+	reaction.mAngularImpulse = mSwingTwistConstraintPart.GetTotalAngularImpulse();
+	for (int i = 0; i < 3; ++i)
+		if (mMotorConstraintPart[i].IsActive())
+			reaction.mAngularImpulse += mWorldSpaceMotorAxis[i] * mMotorConstraintPart[i].GetTotalLambda();
+}
+
 void SwingTwistConstraint::SetupVelocityConstraint(float inDeltaTime)
 {
+	if (mReaction)
+		mReaction->BeginSubstep();
 	// Setup point constraint
 	Mat44 rotation1 = Mat44::sRotation(mBody1->GetRotation());
 	Mat44 rotation2 = Mat44::sRotation(mBody2->GetRotation());
@@ -353,6 +368,8 @@ void SwingTwistConstraint::SetupVelocityConstraint(float inDeltaTime)
 
 void SwingTwistConstraint::ResetWarmStart()
 {
+	if (mReaction)
+		mReaction->Reset();
 	for (AngleConstraintPart &c : mMotorConstraintPart)
 		c.Deactivate();
 	mSwingTwistConstraintPart.Deactivate();
@@ -430,6 +447,8 @@ bool SwingTwistConstraint::SolveVelocityConstraint(float inDeltaTime)
 
 bool SwingTwistConstraint::SolvePositionConstraint(float inDeltaTime, float inBaumgarte)
 {
+	if (mReaction && mReaction->mPending)
+		CaptureReaction();
 	bool impulse = false;
 
 	// Solve rotation violations
@@ -508,6 +527,8 @@ void SwingTwistConstraint::SaveState(StateRecorder &inStream) const
 
 void SwingTwistConstraint::RestoreState(StateRecorder &inStream)
 {
+	if (mReaction)
+		mReaction->Reset();
 	TwoBodyConstraint::RestoreState(inStream);
 
 	mPointConstraintPart.RestoreState(inStream);

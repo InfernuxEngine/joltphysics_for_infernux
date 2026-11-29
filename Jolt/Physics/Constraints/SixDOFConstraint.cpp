@@ -348,8 +348,35 @@ void SixDOFConstraint::SetTargetOrientationCS(QuatArg inOrientation)
 		mTargetOrientation = inOrientation;
 }
 
+void SixDOFConstraint::CaptureReaction() const
+{
+	if (!mReaction || !mReaction->mPending)
+		return;
+	auto &reaction = *mReaction;
+	reaction.mPending = false;
+	reaction.mLinearImpulse = IsTranslationFullyConstrained()? mPointConstraintPart.GetTotalLambda() : Vec3::sZero();
+	if (!IsTranslationFullyConstrained() && IsTranslationConstrained())
+		for (int i = 0; i < 3; ++i)
+			if (mTranslationConstraintPart[i].IsActive())
+				reaction.mLinearImpulse += mTranslationAxis[i] * mTranslationConstraintPart[i].GetTotalLambda();
+	if (mTranslationMotorActive)
+		for (int i = 0; i < 3; ++i)
+			if (mMotorTranslationConstraintPart[i].IsActive())
+				reaction.mLinearImpulse += mTranslationAxis[i] * mMotorTranslationConstraintPart[i].GetTotalLambda();
+
+	reaction.mAngularImpulse = IsRotationFullyConstrained()? mRotationConstraintPart.GetTotalLambda() : Vec3::sZero();
+	if (!IsRotationFullyConstrained() && IsRotationConstrained())
+		reaction.mAngularImpulse += mSwingTwistConstraintPart.GetTotalAngularImpulse();
+	if (mRotationMotorActive)
+		for (int i = 0; i < 3; ++i)
+			if (mMotorRotationConstraintPart[i].IsActive())
+				reaction.mAngularImpulse += mRotationAxis[i] * mMotorRotationConstraintPart[i].GetTotalLambda();
+}
+
 void SixDOFConstraint::SetupVelocityConstraint(float inDeltaTime)
 {
+	if (mReaction)
+		mReaction->BeginSubstep();
 	// Get body rotations
 	Quat rotation1 = mBody1->GetRotation();
 	Quat rotation2 = mBody2->GetRotation();
@@ -595,6 +622,8 @@ void SixDOFConstraint::SetupVelocityConstraint(float inDeltaTime)
 
 void SixDOFConstraint::ResetWarmStart()
 {
+	if (mReaction)
+		mReaction->Reset();
 	for (AxisConstraintPart &c : mMotorTranslationConstraintPart)
 		c.Deactivate();
 	for (AngleConstraintPart &c : mMotorRotationConstraintPart)
@@ -719,6 +748,8 @@ bool SixDOFConstraint::SolveVelocityConstraint(float inDeltaTime)
 
 bool SixDOFConstraint::SolvePositionConstraint(float inDeltaTime, float inBaumgarte)
 {
+	if (mReaction && mReaction->mPending)
+		CaptureReaction();
 	bool impulse = false;
 
 	if (IsRotationFullyConstrained())
@@ -876,6 +907,8 @@ void SixDOFConstraint::SaveState(StateRecorder &inStream) const
 
 void SixDOFConstraint::RestoreState(StateRecorder &inStream)
 {
+	if (mReaction)
+		mReaction->Reset();
 	TwoBodyConstraint::RestoreState(inStream);
 
 	for (AxisConstraintPart &c : mTranslationConstraintPart)

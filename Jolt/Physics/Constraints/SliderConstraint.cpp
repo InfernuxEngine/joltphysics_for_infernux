@@ -261,8 +261,29 @@ void SliderConstraint::CalculateMotorConstraintProperties(float inDeltaTime)
 	}
 }
 
+void SliderConstraint::CaptureReaction() const
+{
+	if (!mReaction || !mReaction->mPending)
+		return;
+	auto &reaction = *mReaction;
+	reaction.mPending = false;
+	const auto &position = mPositionConstraintPart.GetTotalLambda();
+	reaction.mLinearImpulse = Vec3::sZero();
+	if (position[0] != 0.0f)
+		reaction.mLinearImpulse += mN1 * position[0];
+	if (position[1] != 0.0f)
+		reaction.mLinearImpulse += mN2 * position[1];
+	const float axis_impulse = (mPositionLimitsConstraintPart.IsActive()? mPositionLimitsConstraintPart.GetTotalLambda() : 0.0f)
+		+ (mMotorConstraintPart.IsActive()? mMotorConstraintPart.GetTotalLambda() : 0.0f);
+	if (axis_impulse != 0.0f)
+		reaction.mLinearImpulse += mWorldSpaceSliderAxis * axis_impulse;
+	reaction.mAngularImpulse = mRotationConstraintPart.GetTotalLambda();
+}
+
 void SliderConstraint::SetupVelocityConstraint(float inDeltaTime)
 {
+	if (mReaction)
+		mReaction->BeginSubstep();
 	// Calculate constraint properties that are constant while bodies don't move
 	Mat44 rotation1 = Mat44::sRotation(mBody1->GetRotation());
 	Mat44 rotation2 = Mat44::sRotation(mBody2->GetRotation());
@@ -276,6 +297,8 @@ void SliderConstraint::SetupVelocityConstraint(float inDeltaTime)
 
 void SliderConstraint::ResetWarmStart()
 {
+	if (mReaction)
+		mReaction->Reset();
 	mMotorConstraintPart.Deactivate();
 	mPositionConstraintPart.Deactivate();
 	mRotationConstraintPart.Deactivate();
@@ -348,6 +371,8 @@ bool SliderConstraint::SolveVelocityConstraint(float inDeltaTime)
 
 bool SliderConstraint::SolvePositionConstraint(float inDeltaTime, float inBaumgarte)
 {
+	if (mReaction && mReaction->mPending)
+		CaptureReaction();
 	// Motor operates on velocities only, don't call SolvePositionConstraint
 
 	// Solve position constraint along 2 axis
@@ -454,6 +479,8 @@ void SliderConstraint::SaveState(StateRecorder &inStream) const
 
 void SliderConstraint::RestoreState(StateRecorder &inStream)
 {
+	if (mReaction)
+		mReaction->Reset();
 	TwoBodyConstraint::RestoreState(inStream);
 
 	mMotorConstraintPart.RestoreState(inStream);

@@ -195,6 +195,13 @@ public:
 		return mTotalLambda;
 	}
 
+	/// World-space angular impulse on body 2 using the actual velocity solver Jacobian.
+	/// Read before position constraint setup changes the cached axes.
+	Vec3						GetTotalAngularImpulse() const
+	{
+		return mTotalLambda.IsZero()? Vec3::sZero() : mB2xA1 * mTotalLambda[0] + mC2xA1 * mTotalLambda[1];
+	}
+
 	/// Save state of this constraint part
 	void						SaveState(StateRecorder &inStream) const
 	{

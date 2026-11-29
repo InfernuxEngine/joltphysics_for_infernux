@@ -121,8 +121,20 @@ void FixedConstraint::NotifyShapeChanged(const BodyID &inBodyID, Vec3Arg inDelta
 		mLocalSpacePosition2 -= inDeltaCOM;
 }
 
+void FixedConstraint::CaptureReaction() const
+{
+	if (!mReaction || !mReaction->mPending)
+		return;
+	auto &reaction = *mReaction;
+	reaction.mPending = false;
+	reaction.mLinearImpulse = mPointConstraintPart.GetTotalLambda();
+	reaction.mAngularImpulse = mRotationConstraintPart.GetTotalLambda();
+}
+
 void FixedConstraint::SetupVelocityConstraint(float inDeltaTime)
 {
+	if (mReaction)
+		mReaction->BeginSubstep();
 	// Calculate constraint values that don't change when the bodies don't change position
 	Mat44 rotation1 = Mat44::sRotation(mBody1->GetRotation());
 	Mat44 rotation2 = Mat44::sRotation(mBody2->GetRotation());
@@ -132,6 +144,8 @@ void FixedConstraint::SetupVelocityConstraint(float inDeltaTime)
 
 void FixedConstraint::ResetWarmStart()
 {
+	if (mReaction)
+		mReaction->Reset();
 	mRotationConstraintPart.Deactivate();
 	mPointConstraintPart.Deactivate();
 }
@@ -156,6 +170,8 @@ bool FixedConstraint::SolveVelocityConstraint(float inDeltaTime)
 
 bool FixedConstraint::SolvePositionConstraint(float inDeltaTime, float inBaumgarte)
 {
+	if (mReaction && mReaction->mPending)
+		CaptureReaction();
 	// Solve rotation constraint
 	mRotationConstraintPart.CalculateConstraintProperties(*mBody1, Mat44::sRotation(mBody1->GetRotation()), *mBody2, Mat44::sRotation(mBody2->GetRotation()));
 	bool rot = mRotationConstraintPart.SolvePositionConstraint(*mBody1, *mBody2, mInvInitialOrientation, inBaumgarte);
@@ -192,6 +208,8 @@ void FixedConstraint::SaveState(StateRecorder &inStream) const
 
 void FixedConstraint::RestoreState(StateRecorder &inStream)
 {
+	if (mReaction)
+		mReaction->Reset();
 	TwoBodyConstraint::RestoreState(inStream);
 
 	mRotationConstraintPart.RestoreState(inStream);

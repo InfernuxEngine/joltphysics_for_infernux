@@ -248,8 +248,25 @@ void HingeConstraint::CalculateMotorConstraintProperties(float inDeltaTime)
 	}
 }
 
+void HingeConstraint::CaptureReaction() const
+{
+	if (!mReaction || !mReaction->mPending)
+		return;
+	auto &reaction = *mReaction;
+	reaction.mPending = false;
+	reaction.mLinearImpulse = mPointConstraintPart.GetTotalLambda();
+	reaction.mAngularImpulse = mRotationConstraintPart.GetTotalAngularImpulse();
+	// The fork applies the combined motor/passive/armature impulse, not just the motor lambda.
+	const float axis_impulse = (mMotorConstraintPart.IsActive()? float(mTotalAxisLambda) : 0.0f)
+		+ (mRotationLimitsConstraintPart.IsActive()? mRotationLimitsConstraintPart.GetTotalLambda() : 0.0f);
+	if (axis_impulse != 0.0f)
+		reaction.mAngularImpulse += mA1 * axis_impulse;
+}
+
 void HingeConstraint::SetupVelocityConstraint(float inDeltaTime)
 {
+	if (mReaction)
+		mReaction->BeginSubstep();
 	// Freeze the preceding physical rotor velocity for the whole substep.
 	// Total impulse remains the previous step's warm-start guess until WarmStart.
 	mRotorSpeed = GetRotorSpeed();
@@ -275,6 +292,8 @@ void HingeConstraint::SetupVelocityConstraint(float inDeltaTime)
 
 void HingeConstraint::ResetWarmStart()
 {
+	if (mReaction)
+		mReaction->Reset();
 	mRotorSpeed = GetRotorSpeed();
 	mTotalAxisLambda = mRotorLambda = mWarmStartRotorLambda = 0.0;
 	mPassiveLambda = 0.0f;
@@ -357,6 +376,8 @@ bool HingeConstraint::SolveVelocityConstraint(float inDeltaTime)
 
 bool HingeConstraint::SolvePositionConstraint(float inDeltaTime, float inBaumgarte)
 {
+	if (mReaction && mReaction->mPending)
+		CaptureReaction();
 	// Motor operates on velocities only, don't call SolvePositionConstraint
 
 	// Solve point constraint
@@ -434,6 +455,8 @@ void HingeConstraint::SaveState(StateRecorder &inStream) const
 
 void HingeConstraint::RestoreState(StateRecorder &inStream)
 {
+	if (mReaction)
+		mReaction->Reset();
 	TwoBodyConstraint::RestoreState(inStream);
 
 	mMotorConstraintPart.RestoreState(inStream);

@@ -527,6 +527,20 @@ public:
 		return mTwistLimitConstraintPart.GetTotalLambda();
 	}
 
+	/// World-space angular impulse on body 2, including the signs of the active limit axes.
+	/// Read before position constraint setup changes the cached axes.
+	Vec3						GetTotalAngularImpulse() const
+	{
+		Vec3 impulse = Vec3::sZero();
+		if (mSwingLimitYConstraintPart.IsActive())
+			impulse += mWorldSpaceSwingLimitYRotationAxis * mSwingLimitYConstraintPart.GetTotalLambda();
+		if (mSwingLimitZConstraintPart.IsActive())
+			impulse += mWorldSpaceSwingLimitZRotationAxis * mSwingLimitZConstraintPart.GetTotalLambda();
+		if (mTwistLimitConstraintPart.IsActive())
+			impulse += mWorldSpaceTwistLimitRotationAxis * mTwistLimitConstraintPart.GetTotalLambda();
+		return impulse;
+	}
+
 	/// Save state of this constraint part
 	void						SaveState(StateRecorder &inStream) const
 	{

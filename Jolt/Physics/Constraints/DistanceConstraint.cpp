@@ -156,13 +156,27 @@ void DistanceConstraint::CalculateConstraintProperties(float inDeltaTime)
 		mAxisConstraint.Deactivate();
 }
 
+void DistanceConstraint::CaptureReaction() const
+{
+	if (!mReaction || !mReaction->mPending)
+		return;
+	auto &reaction = *mReaction;
+	reaction.mPending = false;
+	reaction.mLinearImpulse = mAxisConstraint.IsActive()? mWorldSpaceNormal * mAxisConstraint.GetTotalLambda() : Vec3::sZero();
+	reaction.mAngularImpulse = Vec3::sZero();
+}
+
 void DistanceConstraint::SetupVelocityConstraint(float inDeltaTime)
 {
+	if (mReaction)
+		mReaction->BeginSubstep();
 	CalculateConstraintProperties(inDeltaTime);
 }
 
 void DistanceConstraint::ResetWarmStart()
 {
+	if (mReaction)
+		mReaction->Reset();
 	mAxisConstraint.Deactivate();
 }
 
@@ -181,6 +195,8 @@ bool DistanceConstraint::SolveVelocityConstraint(float inDeltaTime)
 
 bool DistanceConstraint::SolvePositionConstraint(float inDeltaTime, float inBaumgarte)
 {
+	if (mReaction && mReaction->mPending)
+		CaptureReaction();
 	if (mLimitsSpringSettings.mFrequency <= 0.0f) // When the spring is active, we don't need to solve the position constraint
 	{
 		float distance = Vec3(mWorldSpacePosition2 - mWorldSpacePosition1).Dot(mWorldSpaceNormal);
@@ -244,6 +260,8 @@ void DistanceConstraint::SaveState(StateRecorder &inStream) const
 
 void DistanceConstraint::RestoreState(StateRecorder &inStream)
 {
+	if (mReaction)
+		mReaction->Reset();
 	TwoBodyConstraint::RestoreState(inStream);
 
 	mAxisConstraint.RestoreState(inStream);
