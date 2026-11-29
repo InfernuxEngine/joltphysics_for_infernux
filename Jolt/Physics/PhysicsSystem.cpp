@@ -118,6 +118,18 @@ void PhysicsSystem::OptimizeBroadPhase()
 	mBroadPhase->Optimize();
 }
 
+bool PhysicsSystem::ReserveBodyCapacity(uint inMaxBodies)
+{
+	if (inMaxBodies > cMaxBodiesLimit)
+		return false;
+	if (inMaxBodies > GetMaxBodies())
+	{
+		mBroadPhase->ReserveBodyCapacity(inMaxBodies);
+		mBodyManager.ReserveBodyCapacity(inMaxBodies);
+	}
+	return true;
+}
+
 void PhysicsSystem::AddStepListener(PhysicsStepListener *inListener)
 {
 	lock_guard lock(mStepListenersMutex);

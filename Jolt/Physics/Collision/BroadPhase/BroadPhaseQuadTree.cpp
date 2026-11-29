@@ -11,6 +11,13 @@
 
 JPH_NAMESPACE_BEGIN
 
+static uint32 sNodeCapacity(uint inMaxBodies)
+{
+	uint32 num_leaves = (inMaxBodies + 1) / 2; // Assume 50% fill.
+	uint32 num_nodes = num_leaves + (num_leaves + 2) / 3; // Sum(num_leaves * 4^-i).
+	return 2 * num_nodes; // Both the current and rebuilding trees may be live.
+}
+
 BroadPhaseQuadTree::~BroadPhaseQuadTree()
 {
 	delete [] mLayers;
@@ -36,11 +43,7 @@ void BroadPhaseQuadTree::Init(BodyManager *inBodyManager, const BroadPhaseLayerI
 	// Initialize tracking data
 	mTracking.resize(mMaxBodies);
 
-	// Init allocator
-	// Estimate the amount of nodes we're going to need
-	uint32 num_leaves = (uint32)(mMaxBodies + 1) / 2; // Assume 50% fill
-	uint32 num_leaves_plus_internal_nodes = num_leaves + (num_leaves + 2) / 3; // = Sum(num_leaves * 4^-i) with i = [0, Inf].
-	mAllocator.Init(2 * num_leaves_plus_internal_nodes, 256); // We use double the amount of nodes while rebuilding the tree during Update()
+	mAllocator.Init(sNodeCapacity(uint(mMaxBodies)), 256);
 
 	// Init sub trees
 	mLayers = new QuadTree [mNumLayers];
@@ -53,6 +56,16 @@ void BroadPhaseQuadTree::Init(BodyManager *inBodyManager, const BroadPhaseLayerI
 		mLayers[l].SetName(inLayerInterface.GetBroadPhaseLayerName(BroadPhaseLayer(BroadPhaseLayer::Type(l))));
 #endif // JPH_EXTERNAL_PROFILE || JPH_PROFILE_ENABLED
 	}
+}
+
+void BroadPhaseQuadTree::ReserveBodyCapacity(uint inMaxBodies)
+{
+	if (inMaxBodies <= mMaxBodies)
+		return;
+
+	mAllocator.Reserve(sNodeCapacity(inMaxBodies));
+	mTracking.resize(inMaxBodies);
+	mMaxBodies = inMaxBodies;
 }
 
 void BroadPhaseQuadTree::FrameSync()
@@ -163,7 +176,7 @@ BroadPhase::AddState BroadPhaseQuadTree::AddBodiesPrepare(BodyID *ioBodies, int 
 		return nullptr;
 
 	const BodyVector &bodies = mBodyManager->GetBodies();
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	LayerState *state = new LayerState [mNumLayers];
 
@@ -223,7 +236,7 @@ void BroadPhaseQuadTree::AddBodiesFinalize(BodyID *ioBodies, int inNumber, AddSt
 	SharedLock lock(mUpdateMutex JPH_IF_ENABLE_ASSERTS(, mLockContext, EPhysicsLockTypes::BroadPhaseUpdate));
 
 	BodyVector &bodies = mBodyManager->GetBodies();
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	LayerState *state = (LayerState *)inAddState;
 
@@ -262,7 +275,7 @@ void BroadPhaseQuadTree::AddBodiesAbort(BodyID *ioBodies, int inNumber, AddState
 	}
 
 	JPH_IF_ENABLE_ASSERTS(const BodyVector &bodies = mBodyManager->GetBodies();)
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	LayerState *state = (LayerState *)inAddState;
 
@@ -302,7 +315,7 @@ void BroadPhaseQuadTree::RemoveBodies(BodyID *ioBodies, int inNumber)
 	SharedLock lock(mUpdateMutex JPH_IF_ENABLE_ASSERTS(, mLockContext, EPhysicsLockTypes::BroadPhaseUpdate));
 
 	BodyVector &bodies = mBodyManager->GetBodies();
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	// Sort bodies on layer
 	Tracking *tracking = mTracking.data(); // C pointer or else sort is incredibly slow in debug mode
@@ -353,7 +366,7 @@ void BroadPhaseQuadTree::NotifyBodiesAABBChanged(BodyID *ioBodies, int inNumber,
 		JPH_ASSERT(mUpdateMutex.is_locked());
 
 	const BodyVector &bodies = mBodyManager->GetBodies();
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	// Sort bodies on layer
 	const Tracking *tracking = mTracking.data(); // C pointer or else sort is incredibly slow in debug mode
@@ -389,7 +402,7 @@ void BroadPhaseQuadTree::NotifyBodiesLayerChanged(BodyID *ioBodies, int inNumber
 
 	// First sort the bodies that actually changed layer to beginning of the array
 	const BodyVector &bodies = mBodyManager->GetBodies();
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 	for (BodyID *body_id = ioBodies + inNumber - 1; body_id >= ioBodies; --body_id)
 	{
 		uint32 index = body_id->GetIndex();
@@ -421,7 +434,7 @@ void BroadPhaseQuadTree::CastRay(const RayCast &inRay, RayCastBodyCollector &ioC
 {
 	JPH_PROFILE_FUNCTION();
 
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	// Prevent this from running in parallel with node deletion in FrameSync(), see notes there
 	shared_lock lock(mQueryLocks[mQueryLockIdx]);
@@ -430,7 +443,7 @@ void BroadPhaseQuadTree::CastRay(const RayCast &inRay, RayCastBodyCollector &ioC
 
 void BroadPhaseQuadTree::CastRayNoLock(const RayCast &inRay, RayCastBodyCollector &ioCollector, const BroadPhaseLayerFilter &inBroadPhaseLayerFilter, const ObjectLayerFilter &inObjectLayerFilter) const
 {
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	// Loop over all layers and test the ones that could hit
 	for (BroadPhaseLayer::Type l = 0; l < mNumLayers; ++l)
@@ -450,7 +463,7 @@ void BroadPhaseQuadTree::CollideAABox(const AABox &inBox, CollideShapeBodyCollec
 {
 	JPH_PROFILE_FUNCTION();
 
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	// Prevent this from running in parallel with node deletion in FrameSync(), see notes there
 	shared_lock lock(mQueryLocks[mQueryLockIdx]);
@@ -473,7 +486,7 @@ void BroadPhaseQuadTree::CollideSphere(Vec3Arg inCenter, float inRadius, Collide
 {
 	JPH_PROFILE_FUNCTION();
 
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	// Prevent this from running in parallel with node deletion in FrameSync(), see notes there
 	shared_lock lock(mQueryLocks[mQueryLockIdx]);
@@ -496,7 +509,7 @@ void BroadPhaseQuadTree::CollidePoint(Vec3Arg inPoint, CollideShapeBodyCollector
 {
 	JPH_PROFILE_FUNCTION();
 
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	// Prevent this from running in parallel with node deletion in FrameSync(), see notes there
 	shared_lock lock(mQueryLocks[mQueryLockIdx]);
@@ -519,7 +532,7 @@ void BroadPhaseQuadTree::CollideOrientedBox(const OrientedBox &inBox, CollideSha
 {
 	JPH_PROFILE_FUNCTION();
 
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	// Prevent this from running in parallel with node deletion in FrameSync(), see notes there
 	shared_lock lock(mQueryLocks[mQueryLockIdx]);
@@ -542,7 +555,7 @@ void BroadPhaseQuadTree::CastAABoxNoLock(const AABoxCast &inBox, CastShapeBodyCo
 {
 	JPH_PROFILE_FUNCTION();
 
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	// Loop over all layers and test the ones that could hit
 	for (BroadPhaseLayer::Type l = 0; l < mNumLayers; ++l)
@@ -571,7 +584,7 @@ void BroadPhaseQuadTree::FindCollidingPairs(BodyID *ioActiveBodies, int inNumAct
 	JPH_PROFILE_FUNCTION();
 
 	const BodyVector &bodies = mBodyManager->GetBodies();
-	JPH_ASSERT(mMaxBodies == mBodyManager->GetMaxBodies());
+	JPH_ASSERT(mMaxBodies >= mBodyManager->GetMaxBodies());
 
 	// Note that we don't take any locks at this point. We know that the tree is not going to be swapped or deleted while finding collision pairs due to the way the jobs are scheduled in the PhysicsSystem::Update.
 

@@ -98,9 +98,6 @@ BodyManager::~BodyManager()
 	for (Body *b : mBodies)
 		if (sIsValidBodyPointer(b))
 			sDeleteBody(b);
-
-	for (BodyID *active_bodies : mActiveBodies)
-		delete [] active_bodies;
 }
 
 void BodyManager::Init(uint inMaxBodies, uint inNumBodyMutexes, const BroadPhaseLayerInterface &inLayerInterface)
@@ -116,21 +113,22 @@ void BodyManager::Init(uint inMaxBodies, uint inNumBodyMutexes, const BroadPhase
 	// Allocate the body mutexes
 	mBodyMutexes.Init(num_body_mutexes);
 
-	// Allocate space for bodies
-	mBodies.reserve(inMaxBodies);
-
-	// Allocate space for active bodies
-	for (BodyID *&active_bodies : mActiveBodies)
-	{
-		JPH_ASSERT(active_bodies == nullptr);
-		active_bodies = new BodyID [inMaxBodies];
-	}
-
-	// Allocate space for sequence numbers
-	mBodySequenceNumbers.resize(inMaxBodies, 0);
+	ReserveBodyCapacity(inMaxBodies);
 
 	// Keep layer interface
 	mBroadPhaseLayerInterface = &inLayerInterface;
+}
+
+void BodyManager::ReserveBodyCapacity(uint inMaxBodies)
+{
+	if (inMaxBodies <= GetMaxBodies())
+		return;
+
+	for (auto &active_bodies : mActiveBodies)
+		active_bodies.resize(inMaxBodies);
+	mBodies.reserve(inMaxBodies);
+	// Publish the usable body capacity only once its supporting arrays are ready.
+	mBodySequenceNumbers.resize(inMaxBodies, 0);
 }
 
 uint BodyManager::GetNumBodies() const
@@ -146,7 +144,7 @@ BodyManager::BodyStats BodyManager::GetBodyStats() const
 
 	BodyStats stats;
 	stats.mNumBodies = mNumBodies;
-	stats.mMaxBodies = uint(mBodies.capacity());
+	stats.mMaxBodies = GetMaxBodies();
 
 	for (const Body *body : mBodies)
 		if (sIsValidBodyPointer(body))
@@ -255,7 +253,7 @@ bool BodyManager::AddBody(Body *ioBody)
 		}
 		else
 		{
-			if (mBodies.size() < mBodies.capacity())
+			if (mBodies.size() < GetMaxBodies())
 			{
 				// Allocate a new entry, note that the array should not actually resize since we've reserved it at init time
 				idx = uint32(mBodies.size());
@@ -291,7 +289,7 @@ bool BodyManager::AddBodyWithCustomID(Body *ioBody, const BodyID &inBodyID)
 
 		// Check if index is beyond the max body ID
 		uint32 idx = inBodyID.GetIndex();
-		if (idx >= mBodies.capacity())
+	if (idx >= GetMaxBodies())
 			return false; // Return error
 
 		if (idx < mBodies.size())
@@ -453,7 +451,7 @@ void BodyManager::AddBodyToActiveBodies(Body &ioBody)
 	// Select the correct array to use
 	int type = (int)ioBody.GetBodyType();
 	atomic<uint32> &num_active_bodies = mNumActiveBodies[type];
-	BodyID *active_bodies = mActiveBodies[type];
+	BodyID *active_bodies = mActiveBodies[type].data();
 
 	MotionProperties *mp = ioBody.mMotionProperties;
 	uint32 num_active_bodies_val = num_active_bodies.load(memory_order_relaxed);
@@ -472,7 +470,7 @@ void BodyManager::RemoveBodyFromActiveBodies(Body &ioBody)
 	// Select the correct array to use
 	int type = (int)ioBody.GetBodyType();
 	atomic<uint32> &num_active_bodies = mNumActiveBodies[type];
-	BodyID *active_bodies = mActiveBodies[type];
+	BodyID *active_bodies = mActiveBodies[type].data();
 
 	uint32 last_body_index = num_active_bodies.load(memory_order_relaxed) - 1;
 	MotionProperties *mp = ioBody.mMotionProperties;
@@ -623,7 +621,7 @@ void BodyManager::GetActiveBodies(EBodyType inType, BodyIDVector &outBodyIDs) co
 
 	UniqueLock lock(mActiveBodiesMutex JPH_IF_ENABLE_ASSERTS(, this, EPhysicsLockTypes::ActiveBodiesList));
 
-	const BodyID *active_bodies = mActiveBodies[(int)inType];
+	const BodyID *active_bodies = mActiveBodies[(int)inType].data();
 	outBodyIDs.assign(active_bodies, active_bodies + mNumActiveBodies[(int)inType].load(memory_order_relaxed));
 }
 
@@ -1132,7 +1130,7 @@ void BodyManager::ValidateActiveBodyBounds()
 	UniqueLock lock(mActiveBodiesMutex JPH_IF_ENABLE_ASSERTS(, this, EPhysicsLockTypes::ActiveBodiesList));
 
 	for (uint type = 0; type < cBodyTypeCount; ++type)
-		for (BodyID *id = mActiveBodies[type], *id_end = mActiveBodies[type] + mNumActiveBodies[type].load(memory_order_relaxed); id < id_end; ++id)
+		for (BodyID *id = mActiveBodies[type].data(), *id_end = mActiveBodies[type].data() + mNumActiveBodies[type].load(memory_order_relaxed); id < id_end; ++id)
 		{
 			const Body *body = mBodies[id->GetIndex()];
 			body->ValidateCachedBounds();
@@ -1148,7 +1146,7 @@ void BodyManager::ResetSimulationStats()
 	UniqueLock lock(mActiveBodiesMutex JPH_IF_ENABLE_ASSERTS(, this, EPhysicsLockTypes::ActiveBodiesList));
 
 	for (uint type = 0; type < cBodyTypeCount; ++type)
-		for (BodyID *id = mActiveBodies[type], *id_end = mActiveBodies[type] + mNumActiveBodies[type].load(memory_order_relaxed); id < id_end; ++id)
+		for (BodyID *id = mActiveBodies[type].data(), *id_end = mActiveBodies[type].data() + mNumActiveBodies[type].load(memory_order_relaxed); id < id_end; ++id)
 		{
 			const Body *body = mBodies[id->GetIndex()];
 			body->mMotionProperties->GetSimulationStats().Reset();
@@ -1165,7 +1163,7 @@ void BodyManager::ReportSimulationStats()
 	double us_per_tick = 1000000.0 / Profiler::sInstance->GetProcessorTicksPerSecond();
 
 	for (uint type = 0; type < cBodyTypeCount; ++type)
-		for (BodyID *id = mActiveBodies[type], *id_end = mActiveBodies[type] + mNumActiveBodies[type].load(memory_order_relaxed); id < id_end; ++id)
+		for (BodyID *id = mActiveBodies[type].data(), *id_end = mActiveBodies[type].data() + mNumActiveBodies[type].load(memory_order_relaxed); id < id_end; ++id)
 		{
 			const Body *body = mBodies[id->GetIndex()];
 			const MotionProperties *mp = body->mMotionProperties;

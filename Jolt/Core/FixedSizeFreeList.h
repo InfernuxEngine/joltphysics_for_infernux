@@ -84,6 +84,9 @@ public:
 	/// Initialize the free list, up to inMaxObjects can be allocated
 	inline void				Init(uint inMaxObjects, uint inPageSize);
 
+	/// Grow the page directory at an exclusive boundary. Existing objects retain their addresses and indices.
+	inline void				Reserve(uint inMaxObjects);
+
 	/// Lockless construct a new object, inParameters are passed on to the constructor
 	template <typename... Parameters>
 	inline uint32			ConstructObject(Parameters &&... inParameters);

@@ -50,6 +50,21 @@ void FixedSizeFreeList<Object>::Init(uint inMaxObjects, uint inPageSize)
 }
 
 template <typename Object>
+void FixedSizeFreeList<Object>::Reserve(uint inMaxObjects)
+{
+	uint32 num_pages = (inMaxObjects + mPageSize - 1) / mPageSize;
+	if (num_pages <= mNumPages)
+		return;
+
+	auto **pages = reinterpret_cast<ObjectStorage **>(Allocate(num_pages * sizeof(ObjectStorage *)));
+	memcpy(pages, mPages, (mNumObjectsAllocated / mPageSize) * sizeof(ObjectStorage *));
+	Free(mPages);
+	mPages = pages;
+	JPH_IF_ENABLE_ASSERTS(mNumFreeObjects.fetch_add((num_pages - mNumPages) * mPageSize, memory_order_relaxed);)
+	mNumPages = num_pages;
+}
+
+template <typename Object>
 template <typename... Parameters>
 uint32 FixedSizeFreeList<Object>::ConstructObject(Parameters &&... inParameters)
 {

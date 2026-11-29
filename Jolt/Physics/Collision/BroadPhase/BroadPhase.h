@@ -31,6 +31,9 @@ public:
 	/// Note that the broadphase takes a pointer to the data inside inObjectToBroadPhaseLayer so this object should remain static.
 	virtual void		Init(BodyManager *inBodyManager, const BroadPhaseLayerInterface &inLayerInterface);
 
+	/// Increase index storage while the caller exclusively owns the physics system.
+	virtual void		ReserveBodyCapacity([[maybe_unused]] uint inMaxBodies) { }
+
 	/// Should be called after many objects have been inserted to make the broadphase more efficient, usually done on startup only
 	virtual void		Optimize()															{ /* Optionally overridden by implementation */ }
 

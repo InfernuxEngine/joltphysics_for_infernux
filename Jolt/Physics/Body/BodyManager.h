@@ -55,17 +55,20 @@ public:
 	/// Initialize the manager
 	void							Init(uint inMaxBodies, uint inNumBodyMutexes, const BroadPhaseLayerInterface &inLayerInterface);
 
+	/// Grow the body index and active lists at an exclusive boundary.
+	void							ReserveBodyCapacity(uint inMaxBodies);
+
 	/// Gets the current amount of bodies that are in the body manager
 	uint							GetNumBodies() const;
 
 	/// Gets the max bodies that we can support
-	uint							GetMaxBodies() const						{ return uint(mBodies.capacity()); }
+	uint							GetMaxBodies() const						{ return uint(mBodySequenceNumbers.size()); }
 
 	/// Helper struct that counts the number of bodies of each type
 	struct BodyStats
 	{
 		uint						mNumBodies					= 0;			///< Total number of bodies in the body manager
-		uint						mMaxBodies					= 0;			///< Max allowed number of bodies in the body manager (as configured in Init(...))
+		uint						mMaxBodies					= 0;			///< Current body slot capacity
 
 		uint						mNumBodiesStatic			= 0;			///< Number of static bodies
 
@@ -119,7 +122,7 @@ public:
 	void							GetActiveBodies(EBodyType inType, BodyIDVector &outBodyIDs) const;
 
 	/// Get the list of active bodies. Note: Not thread safe. The active bodies list can change at any moment.
-	const BodyID *					GetActiveBodiesUnsafe(EBodyType inType) const { return mActiveBodies[int(inType)]; }
+	const BodyID *					GetActiveBodiesUnsafe(EBodyType inType) const { return mActiveBodies[int(inType)].data(); }
 
 	/// Get the number of active bodies.
 	uint32							GetNumActiveBodies(EBodyType inType) const	{ return mNumActiveBodies[int(inType)].load(memory_order_acquire); }
@@ -374,7 +377,7 @@ private:
 	mutable Mutex					mActiveBodiesMutex;
 
 	/// List of all active dynamic bodies (size is equal to max amount of bodies)
-	BodyID *						mActiveBodies[cBodyTypeCount] = { };
+	Array<BodyID>					mActiveBodies[cBodyTypeCount];
 
 	/// How many bodies there are in the list of active bodies
 	atomic<uint32>					mNumActiveBodies[cBodyTypeCount] = { };
