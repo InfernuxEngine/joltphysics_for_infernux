@@ -425,6 +425,15 @@ bool PhysicsSystem::SolveSweepIslandConstraints(PhysicsUpdateContext &ioContext,
 		return hits.second - hits.first == 1;
 	};
 	const float tolerance = cDefaultCollisionTolerance / ioContext.mStepDeltaTime;
+	const auto contact_satisfied = [tolerance](const SweepContact &row, Vec3Arg relative) {
+		const float speed = relative.Dot(row.mNormal), total = row.mImpulse.Dot(row.mNormal);
+		const Vec3 slip = relative - speed * row.mNormal;
+		const float bound = row.mSettings.mCombinedFriction * total;
+		const float error = speed + row.mNormalBias;
+		return error >= -tolerance && (total <= 0.0f || error <= tolerance)
+			&& (slip.LengthSq() <= Square(tolerance) || bound <= 0.0f
+				|| -(row.mImpulse - total * row.mNormal).Dot(slip.Normalized()) >= bound * (1.0f - 1.0e-5f));
+	};
 	uint64 rounds = 0;
 	for (;;)
 	{
@@ -449,14 +458,12 @@ bool PhysicsSystem::SolveSweepIslandConstraints(PhysicsUpdateContext &ioContext,
 			Body &a = mBodyManager.GetBody(row.mBody1), &b = mBodyManager.GetBody(row.mBody2);
 			const Vec3 ra(row.mPoint - a.GetCenterOfMassPosition()), rb(row.mPoint - b.GetCenterOfMassPosition());
 			const Vec3 relative = b.GetPointVelocityCOM(rb) - a.GetPointVelocityCOM(ra);
-			const float speed = relative.Dot(row.mNormal), total = row.mImpulse.Dot(row.mNormal);
-			const Vec3 tangent = row.mImpulse - total * row.mNormal, slip = relative - speed * row.mNormal;
-			const bool sliding = slip.LengthSq() > Square(tolerance);
-			const float bound = row.mSettings.mCombinedFriction * total;
-			const float error = speed + row.mNormalBias;
-			if (error >= -tolerance && (total <= 0.0f || error <= tolerance)
-				&& (!sliding || bound <= 0.0f || -tangent.Dot(slip.Normalized()) >= bound * (1.0f - 1.0e-5f)))
+			if (contact_satisfied(row, relative))
 				continue;
+			const float speed = relative.Dot(row.mNormal);
+			const float total = row.mImpulse.Dot(row.mNormal);
+			const Vec3 tangent = row.mImpulse - total * row.mNormal;
+			const bool sliding = (relative - speed * row.mNormal).LengthSq() > Square(tolerance);
 			const float change = speed - row.mLastSpeed;
 			const bool normal_only = row.mSettings.mCombinedFriction == 0.0f || (!sliding && tangent.LengthSq() <= Square(1.0e-5f * total));
 			const float mass = normal_only && row.mLastImpulse * change > 0.0f && single(row.mBody1) && single(row.mBody2)? row.mLastImpulse / change : 0.0f;
@@ -469,6 +476,11 @@ bool PhysicsSystem::SolveSweepIslandConstraints(PhysicsUpdateContext &ioContext,
 		if (!corrected) break;
 		if (++rounds > 64 + 4 * uint64(impacts.size() + rows.size()))
 		{
+			if (std::all_of(rows.begin(), rows.end(), [&](const SweepContact &row) {
+				const Body &a = mBodyManager.GetBody(row.mBody1), &b = mBodyManager.GetBody(row.mBody2);
+				return contact_satisfied(row, b.GetPointVelocity(row.mPoint) - a.GetPointVelocity(row.mPoint));
+			}))
+				break;
 			ioContext.mErrors.fetch_or(uint32(EPhysicsUpdateError::ContinuousMotionDidNotConverge));
 			return false;
 		}
@@ -493,6 +505,25 @@ bool PhysicsSystem::SolveSweepIslandConstraints(PhysicsUpdateContext &ioContext,
 			}
 		}
 	return true;
+}
+
+// Helper function to calculate the motion of a body during this CCD step
+inline static PhysicsUpdateContext::Step::BodyMotion *sGetBodyMotion(const Body &inBody, PhysicsUpdateContext::Step *inStep)
+{
+	if (inBody.IsRigidBody() && !inBody.IsStatic())
+	{
+		uint32 active_index = inBody.GetMotionProperties()->GetIndexInActiveBodiesInternal();
+		if (active_index < inStep->mNumActiveBodyToCCDBody)
+			return &inStep->mBodyMotions[active_index];
+	}
+	return nullptr;
+}
+
+inline static Vec3 sCalculateBodyMotion(const Body &inBody, PhysicsUpdateContext::Step *inStep)
+{
+	if (const auto *motion = sGetBodyMotion(inBody, inStep))
+		return Vec3(motion->mDeltaPosition);
+	return Vec3::sZero();
 }
 
 void PhysicsSystem::AdvanceSweep(PhysicsUpdateContext &ioContext, PhysicsUpdateContext::Step &step, float inFraction, float inRemainingTime)
@@ -537,6 +568,57 @@ void PhysicsSystem::AdvanceSweep(PhysicsUpdateContext &ioContext, PhysicsUpdateC
 		auto *motion = new (&step.mBodyMotions[i]) PhysicsUpdateContext::Step::BodyMotion;
 		delta.StoreFloat3(&motion->mDeltaPosition);
 		step.mActiveBodyToCCDBody[i] = -1;
+	}
+
+	// Recasts translate the shapes at the already integrated orientations.
+	// The solved point velocity can separate while the centers still approach
+	// because the angular part of that velocity isn't part of a linear cast.
+	// Keep those retained contacts feasible in the remaining displacement
+	// without applying a second impact impulse to the physical velocities.
+	const uint projection_steps = step.mSweepContacts.size() > 1? mPhysicsSettings.mNumPositionSteps : 1;
+	for (uint iteration = 0; iteration < projection_steps; ++iteration)
+	{
+		bool adjusted = false;
+		for (const auto &row : step.mSweepContacts)
+		{
+			const Body &a = mBodyManager.GetBody(row.mBody1);
+			const Body &b = mBodyManager.GetBody(row.mBody2);
+			auto *motion_a = sGetBodyMotion(a, &step);
+			auto *motion_b = sGetBodyMotion(b, &step);
+			const Vec3 delta_a = motion_a? Vec3(motion_a->mDeltaPosition) : Vec3::sZero();
+			const Vec3 delta_b = motion_b? Vec3(motion_b->mDeltaPosition) : Vec3::sZero();
+			const float approach = (delta_a - delta_b).Dot(row.mNormal);
+			if (approach <= cDefaultCollisionTolerance)
+				continue;
+
+			const auto response = [&](const Body &body, const PhysicsUpdateContext::Step::BodyMotion *motion, float inverse_mass_scale)
+			{
+				if (motion == nullptr || !body.IsDynamic())
+					return Vec3::sZero();
+				const auto &mp = *body.GetMotionProperties();
+				return mp.LockTranslation(row.mNormal) * (mp.GetInverseMass() * inverse_mass_scale);
+			};
+			const Vec3 response_a = response(a, motion_a, row.mSettings.mInvMassScale1);
+			const Vec3 response_b = response(b, motion_b, row.mSettings.mInvMassScale2);
+			const float effective_inverse_mass = (response_a + response_b).Dot(row.mNormal);
+			if (effective_inverse_mass > 0.0f)
+			{
+				adjusted = true;
+				const float correction = approach / effective_inverse_mass;
+				if (motion_a != nullptr)
+					(delta_a - response_a * correction).StoreFloat3(&motion_a->mDeltaPosition);
+				if (motion_b != nullptr)
+					(delta_b + response_b * correction).StoreFloat3(&motion_b->mDeltaPosition);
+			}
+		}
+		if (!adjusted)
+			break;
+	}
+
+	for (uint32 i = 0; i < step.mNumActiveBodyToCCDBody; ++i)
+	{
+		const Body &body = mBodyManager.GetBody(active[i]);
+		const Vec3 delta(step.mBodyMotions[i].mDeltaPosition);
 		const bool carried = std::binary_search(impacts.begin(), impacts.end(), body.GetID());
 		if (body.IsDynamic() && !body.IsSensor() &&
 			(body.GetMotionProperties()->GetMotionQuality() == EMotionQuality::LinearCast || carried) &&
@@ -2215,25 +2297,6 @@ void PhysicsSystem::JobPostIntegrateVelocity(PhysicsUpdateContext *ioContext, Ph
 			ioContext->mBarrier->AddJob(job);
 		}
 	}
-}
-
-// Helper function to calculate the motion of a body during this CCD step
-inline static PhysicsUpdateContext::Step::BodyMotion *sGetBodyMotion(const Body &inBody, PhysicsUpdateContext::Step *inStep)
-{
-	if (inBody.IsRigidBody() && !inBody.IsStatic())
-	{
-		uint32 active_index = inBody.GetMotionProperties()->GetIndexInActiveBodiesInternal();
-		if (active_index < inStep->mNumActiveBodyToCCDBody)
-			return &inStep->mBodyMotions[active_index];
-	}
-	return nullptr;
-}
-
-inline static Vec3 sCalculateBodyMotion(const Body &inBody, PhysicsUpdateContext::Step *inStep)
-{
-	if (const auto *motion = sGetBodyMotion(inBody, inStep))
-		return Vec3(motion->mDeltaPosition);
-	return Vec3::sZero();
 }
 
 // Helper function that finds the CCD body corresponding to a body (if it exists)

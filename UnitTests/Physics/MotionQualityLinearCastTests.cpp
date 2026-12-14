@@ -7,6 +7,10 @@
 #include "Layers.h"
 #include "LoggingContactListener.h"
 #include "LoggingBodyActivationListener.h"
+#include <Jolt/Physics/Collision/GroupFilterTable.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
 
 TEST_SUITE("MotionQualityLinearCastTests")
 {
@@ -375,5 +379,95 @@ TEST_SUITE("MotionQualityLinearCastTests")
 		CHECK_APPROX_EQUAL(box2.GetPosition(), new_pos2);
 		CHECK_APPROX_EQUAL(box2.GetLinearVelocity(), new_velocity);
 		CHECK_APPROX_EQUAL(box2.GetAngularVelocity(), Vec3::sZero());
+	}
+	TEST_CASE("OffCenterLinearCastImpactOnHingedCompound")
+	{
+		float travel[2] = {};
+		for (bool blocked : { false, true })
+		for (int sample = 0; sample < 12; ++sample)
+		{
+			CAPTURE(blocked);
+			CAPTURE(sample);
+			PhysicsTestContext context(0.02f, 1);
+			PhysicsSettings settings = context.GetSystem()->GetPhysicsSettings();
+			settings.mPenetrationSlop = 0.002f;
+			context.GetSystem()->SetPhysicsSettings(settings);
+
+			Ref<GroupFilterTable> filter = new GroupFilterTable(3);
+			filter->DisableCollision(0, 1);
+			filter->DisableCollision(0, 2);
+			const auto create_dynamic = [&](const Shape *shape, RVec3Arg position, float mass, uint32 group)
+			{
+				BodyCreationSettings body(shape, position, Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
+				body.mMotionQuality = EMotionQuality::LinearCast;
+				body.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+				body.mMassPropertiesOverride.mMass = mass;
+				body.mAngularDamping = 0.32f;
+				body.mLinearDamping = 0.16f;
+				body.mFriction = 0.45f;
+				body.mCollisionGroup = CollisionGroup(filter, 1, group);
+				return &context.CreateBody(body, EActivation::Activate);
+			};
+			const auto hinge = [&](Body &parent, Body &child, RVec3Arg pivot, float angle)
+			{
+				HingeConstraintSettings cfg;
+				cfg.mPoint1 = cfg.mPoint2 = pivot;
+				cfg.mHingeAxis1 = cfg.mHingeAxis2 = Vec3::sAxisZ();
+				cfg.mNormalAxis1 = cfg.mNormalAxis2 = Vec3::sAxisX();
+				cfg.mLimitsMin = -DegreesToRadians(angle);
+				cfg.mLimitsMax = DegreesToRadians(angle);
+				cfg.mViscousDamping = &parent == &Body::sFixedToWorld? 4.0f : 2.5f;
+				context.CreateConstraint<HingeConstraint>(parent, child, cfg);
+			};
+
+			const RVec3 pivot(0, 6, 0);
+			Body &beam = *create_dynamic(new BoxShape(Vec3(4.00535f, 0.14f, 0.18f)), pivot, 16.0f, 0);
+			hinge(Body::sFixedToWorld, beam, pivot, 22.0f);
+			Body *trays[2];
+			for (int side = 0; side < 2; ++side)
+			{
+				const float x = side == 0? -3.73f : 3.73f;
+				const float drop = side == 0? 3.62f : 2.9f;
+				StaticCompoundShapeSettings compound;
+				compound.AddShape(Vec3::sZero(), Quat::sIdentity(), new BoxShape(Vec3(1.36f, 0.14f, 1.46f)));
+				for (float z : { -1.19f, 1.19f })
+					compound.AddShape(Vec3(0, 0.5f * drop, z), Quat::sIdentity(), new BoxShape(Vec3(0.04f, 0.5f * drop, 0.04f), 0.02f));
+				compound.AddShape(Vec3(0, drop, 0), Quat::sIdentity(), new BoxShape(Vec3(0.055f, 0.05f, 1.225f), 0.02f));
+				for (float edge : { -1.31f, 1.31f })
+					compound.AddShape(Vec3(edge, 0.175f, 0), Quat::sIdentity(), new BoxShape(Vec3(0.05f, 0.065f, 1.45f), 0.02f));
+				trays[side] = create_dynamic(compound.Create().Get(), pivot + RVec3(x, -drop, 0), 5.6f, uint32(side + 1));
+				hinge(beam, *trays[side], pivot + RVec3(x, 0, 0), 55.0f);
+			}
+			context.CreateFloor();
+			const auto xy = trays[sample % 2]->GetPosition();
+			if (blocked)
+				context.CreateBox(xy - RVec3(0, 0.5f, 0), Quat::sIdentity(), EMotionType::Static,
+					EMotionQuality::Discrete, Layers::NON_MOVING, Vec3(1, 0.135f, 1.05f));
+
+			const float offset[] = { -0.95f, -0.53f, 0.0f, 0.95f };
+			const float height[] = { 0.6f, 1.1f, 2.0f };
+			BodyCreationSettings weight(new BoxShape(Vec3::sReplicate(0.5f)),
+				xy + RVec3(offset[sample / 3], height[sample % 3], (sample % 3 - 1) * 0.64f),
+				Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
+			weight.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+			weight.mMassPropertiesOverride.mMass = 8.0f;
+			weight.mMotionQuality = EMotionQuality::LinearCast;
+			weight.mLinearVelocity = Vec3(0, -2.4f * float((sample / 2) % 3), 0);
+			context.CreateBody(weight, EActivation::Activate);
+
+			for (int step = 0; step < 125; ++step)
+			{
+				CAPTURE(step);
+				const auto error = context.SimulateSingleStep();
+				if (sample == 6)
+					travel[blocked] = max(travel[blocked], float(xy.GetY() - trays[0]->GetPosition().GetY()));
+				CHECK(uint32(error) == uint32(EPhysicsUpdateError::None));
+				if (error != EPhysicsUpdateError::None)
+					break;
+			}
+		}
+		CHECK(travel[false] > 0.65f);
+		CHECK(travel[true] < 0.5f);
+		CHECK(travel[false] - travel[true] > 0.4f);
 	}
 }
