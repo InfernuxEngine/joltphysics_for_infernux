@@ -434,24 +434,7 @@ bool PhysicsSystem::SolveSweepIslandConstraints(PhysicsUpdateContext &ioContext,
 			&& (slip.LengthSq() <= Square(tolerance) || bound <= 0.0f
 				|| -(row.mImpulse - total * row.mNormal).Dot(slip.Normalized()) >= bound * (1.0f - 1.0e-5f));
 	};
-	uint64 rounds = 0;
-	for (;;)
-	{
-		for (auto &group : local)
-			for (uint iteration = 0; iteration < group.mSteps; ++iteration)
-			{
-				bool applied = false;
-				for (size_t j = group.mFirstJoint; j < group.mLastJoint; ++j)
-					if (joints[j]->SolveVelocityConstraint(ioContext.mStepDeltaTime))
-					{
-						joints[j]->mHadSweepImpulse = true;
-						applied = true;
-					}
-				for (size_t c = group.mFirstContact; c < group.mLastContact; ++c)
-					applied |= mContactManager.SolveVelocityConstraints(contacts[c].first, contacts[c].second);
-				if (!applied) break;
-				group.mChanged = true;
-			}
+	const auto solve_contacts = [&](bool final_pass) {
 		bool corrected = false;
 		for (auto &row : rows)
 		{
@@ -467,11 +450,54 @@ bool PhysicsSystem::SolveSweepIslandConstraints(PhysicsUpdateContext &ioContext,
 			const float change = speed - row.mLastSpeed;
 			const bool normal_only = row.mSettings.mCombinedFriction == 0.0f || (!sliding && tangent.LengthSq() <= Square(1.0e-5f * total));
 			const float mass = normal_only && row.mLastImpulse * change > 0.0f && single(row.mBody1) && single(row.mBody2)? row.mLastImpulse / change : 0.0f;
-			const Vec3 impulse = sApplyCCDContact(a, ra, b, rb, row, mass);
-			row.mLastImpulse = (impulse - row.mImpulse).Dot(row.mNormal);
+			const Vec3 before = row.mImpulse;
+			row.mImpulse = sApplyCCDContact(a, ra, b, rb, row, mass);
+			// A tangent impulse at an offset can change the normal speed. Finish
+			// that local solve only when there is no further pass in this round.
+			if (final_pass && row.mSettings.mCombinedFriction > 0.0f)
+				for (uint i = 1; i < mPhysicsSettings.mNumVelocitySteps; ++i)
+				{
+					if (contact_satisfied(row, b.GetPointVelocityCOM(rb) - a.GetPointVelocityCOM(ra)))
+						break;
+					row.mImpulse = sApplyCCDContact(a, ra, b, rb, row, 0.0f);
+				}
+			row.mLastImpulse = (row.mImpulse - before).Dot(row.mNormal);
 			row.mLastSpeed = speed;
-			row.mImpulse = impulse;
 			corrected = true;
+		}
+		return corrected;
+	};
+	// Alternate the impact rows with the island constraints so that friction
+	// can respond to changes in the joint reactions within each velocity pass.
+	uint passes = 1;
+	for (const auto &group : local)
+		passes = max(passes, group.mSteps);
+	uint64 rounds = 0;
+	for (;;)
+	{
+		bool corrected = false;
+		for (uint iteration = 0; iteration < passes; ++iteration)
+		{
+			bool active = false;
+			for (auto &group : local)
+			{
+				if (iteration >= group.mSteps)
+					continue;
+				bool applied = false;
+				for (size_t j = group.mFirstJoint; j < group.mLastJoint; ++j)
+					if (joints[j]->SolveVelocityConstraint(ioContext.mStepDeltaTime))
+					{
+						joints[j]->mHadSweepImpulse = true;
+						applied = true;
+					}
+				for (size_t c = group.mFirstContact; c < group.mLastContact; ++c)
+					applied |= mContactManager.SolveVelocityConstraints(contacts[c].first, contacts[c].second);
+				group.mChanged |= applied;
+				active |= applied;
+			}
+			corrected = solve_contacts(iteration + 1 == passes);
+			if (!active && !corrected)
+				break;
 		}
 		if (!corrected) break;
 		if (++rounds > 64 + 4 * uint64(impacts.size() + rows.size()))
@@ -531,43 +557,51 @@ void PhysicsSystem::AdvanceSweep(PhysicsUpdateContext &ioContext, PhysicsUpdateC
 	if (inFraction > 0.0f)
 		PublishSweepContacts(ioContext, step);
 	const size_t first_impact = step.mSweepImpacts.size();
-	ResolveCCDVelocities(&ioContext, &step, inFraction);
-	MoveCCDPositions(&step, inFraction);
-	ReleaseCCDWorkspace(&ioContext, &step);
-
+	auto &impacts = step.mSweepImpacts;
+	const bool new_impact = ResolveCCDVelocities(&ioContext, &step, inFraction);
 	JPH_IF_ENABLE_ASSERTS(BodyAccess::Grant grant(BodyAccess::EAccess::ReadWrite, BodyAccess::EAccess::ReadWrite);)
 	JPH_IF_ENABLE_ASSERTS(BodyManager::GrantActiveBodiesAccess grant_active(true, false);)
-	if (!SolveSweepIslandConstraints(ioContext, step, first_impact))
-		return;
-	auto &impacts = step.mSweepImpacts;
-	// Limit physical velocities after the connected mass has taken its impulse.
-	for (size_t i = first_impact; i < impacts.size(); ++i)
+	if (new_impact)
 	{
-		auto *motion = mBodyManager.GetBody(impacts[i]).GetMotionProperties();
-		motion->ClampLinearVelocity();
-		motion->ClampAngularVelocity();
-	}
-	QuickSort(impacts.begin(), impacts.end());
-	impacts.erase(std::unique(impacts.begin(), impacts.end()), impacts.end());
-	step.mSweepRemaining = inRemainingTime;
-	if (inRemainingTime <= 0.0f)
-		return;
+		MoveCCDPositions(&step, inFraction);
+		ReleaseCCDWorkspace(&ioContext, &step);
 
-	// Reuse the native cast workspace at this new origin. Gravity, rotation
-	// and velocity constraints are part of the already admitted substep.
-	const uint32 extra_sources = uint32(std::count_if(impacts.begin(), impacts.end(), [&](BodyID inID)
+		if (!SolveSweepIslandConstraints(ioContext, step, first_impact))
+			return;
+		// Limit physical velocities after the connected mass has taken its impulse.
+		for (size_t i = first_impact; i < impacts.size(); ++i)
+		{
+			auto *motion = mBodyManager.GetBody(impacts[i]).GetMotionProperties();
+			motion->ClampLinearVelocity();
+			motion->ClampAngularVelocity();
+		}
+		QuickSort(impacts.begin(), impacts.end());
+		impacts.erase(std::unique(impacts.begin(), impacts.end()), impacts.end());
+		step.mSweepRemaining = inRemainingTime;
+		if (inRemainingTime <= 0.0f)
+			return;
+
+		// Reuse the native cast workspace at this new origin. Gravity, rotation
+		// and velocity constraints are part of the already admitted substep.
+		const uint32 extra_sources = uint32(std::count_if(impacts.begin(), impacts.end(), [&](BodyID inID)
+		{
+			return mBodyManager.GetBody(inID).GetMotionProperties()->GetMotionQuality() == EMotionQuality::Discrete;
+		}));
+		AllocateCCDWorkspace(&ioContext, &step, extra_sources);
+		const BodyID *active = mBodyManager.GetActiveBodiesUnsafe(EBodyType::RigidBody);
+		for (uint32 i = 0; i < step.mNumActiveBodyToCCDBody; ++i)
+		{
+			const Body &body = mBodyManager.GetBody(active[i]);
+			const Vec3 delta = body.GetLinearVelocity() * inRemainingTime;
+			auto *motion = new (&step.mBodyMotions[i]) PhysicsUpdateContext::Step::BodyMotion;
+			delta.StoreFloat3(&motion->mDeltaPosition);
+		}
+	}
+	else
 	{
-		return mBodyManager.GetBody(inID).GetMotionProperties()->GetMotionQuality() == EMotionQuality::Discrete;
-	}));
-	AllocateCCDWorkspace(&ioContext, &step, extra_sources);
-	const BodyID *active = mBodyManager.GetActiveBodiesUnsafe(EBodyType::RigidBody);
-	for (uint32 i = 0; i < step.mNumActiveBodyToCCDBody; ++i)
-	{
-		const Body &body = mBodyManager.GetBody(active[i]);
-		const Vec3 delta = body.GetLinearVelocity() * inRemainingTime;
-		auto *motion = new (&step.mBodyMotions[i]) PhysicsUpdateContext::Step::BodyMotion;
-		delta.StoreFloat3(&motion->mDeltaPosition);
-		step.mActiveBodyToCCDBody[i] = -1;
+		// No time advanced and no new impulses. Keep the projected trajectories
+		// so the next separating plane refines them instead of undoing prior work.
+		step.ResetCasts();
 	}
 
 	// Recasts translate the shapes at the already integrated orientations.
@@ -587,7 +621,7 @@ void PhysicsSystem::AdvanceSweep(PhysicsUpdateContext &ioContext, PhysicsUpdateC
 			auto *motion_b = sGetBodyMotion(b, &step);
 			const Vec3 delta_a = motion_a? Vec3(motion_a->mDeltaPosition) : Vec3::sZero();
 			const Vec3 delta_b = motion_b? Vec3(motion_b->mDeltaPosition) : Vec3::sZero();
-			const float approach = (delta_a - delta_b).Dot(row.mNormal);
+			const float approach = (delta_a - delta_b).Dot(row.mMotionNormal);
 			if (approach <= cDefaultCollisionTolerance)
 				continue;
 
@@ -596,11 +630,11 @@ void PhysicsSystem::AdvanceSweep(PhysicsUpdateContext &ioContext, PhysicsUpdateC
 				if (motion == nullptr || !body.IsDynamic())
 					return Vec3::sZero();
 				const auto &mp = *body.GetMotionProperties();
-				return mp.LockTranslation(row.mNormal) * (mp.GetInverseMass() * inverse_mass_scale);
+				return mp.LockTranslation(row.mMotionNormal) * (mp.GetInverseMass() * inverse_mass_scale);
 			};
 			const Vec3 response_a = response(a, motion_a, row.mSettings.mInvMassScale1);
 			const Vec3 response_b = response(b, motion_b, row.mSettings.mInvMassScale2);
-			const float effective_inverse_mass = (response_a + response_b).Dot(row.mNormal);
+			const float effective_inverse_mass = (response_a + response_b).Dot(row.mMotionNormal);
 			if (effective_inverse_mass > 0.0f)
 			{
 				adjusted = true;
@@ -615,8 +649,11 @@ void PhysicsSystem::AdvanceSweep(PhysicsUpdateContext &ioContext, PhysicsUpdateC
 			break;
 	}
 
+	const BodyID *active = mBodyManager.GetActiveBodiesUnsafe(EBodyType::RigidBody);
 	for (uint32 i = 0; i < step.mNumActiveBodyToCCDBody; ++i)
 	{
+		step.mActiveBodyToCCDBody[i] = -1;
+		step.mBodyMotions[i].mFraction = 1.0f;
 		const Body &body = mBodyManager.GetBody(active[i]);
 		const Vec3 delta(step.mBodyMotions[i].mDeltaPosition);
 		const bool carried = std::binary_search(impacts.begin(), impacts.end(), body.GetID());
@@ -2757,7 +2794,7 @@ Vec3 PhysicsSystem::sApplyCCDContact(Body &ioBody1, Vec3Arg inArm1, Body &ioBody
 	return solve[int(ioBody2.GetMotionType())](ioBody1, inArm1, ioBody2, inArm2, inContact, inMeasuredMass);
 }
 
-void PhysicsSystem::ResolveCCDVelocities(PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep, float inEventFraction)
+bool PhysicsSystem::ResolveCCDVelocities(PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep, float inEventFraction)
 {
 #ifdef JPH_ENABLE_ASSERTS
 	// Read/write body access
@@ -2777,6 +2814,7 @@ void PhysicsSystem::ResolveCCDVelocities(PhysicsUpdateContext *ioContext, Physic
 	};
 	CCDBody *single = nullptr;
 	uint32 num_impacts = 0;
+	uint32 refinements = 0;
 	const size_t held = ioStep->mSweepContacts.size();
 	for (uint32 i = 0; i < num_ccd_bodies; ++i)
 		if (auto &body = ioStep->GetCCD(i); accepted(body))
@@ -2913,7 +2951,10 @@ void PhysicsSystem::ResolveCCDVelocities(PhysicsUpdateContext *ioContext, Physic
 							const auto same = std::lower_bound(begin, end, key, [](const SweepContact &c, const auto &k) { return c.Key() < k; });
 							if (same != end && same->Key() == key)
 							{
-								ioStep->mSweepImpacts.push_back(body1.GetID());
+								// A zero-time recast can refine the separating plane or hit a different
+								// face of the same shape. Keep the original impact and its impulse.
+								same->mMotionNormal = same->mBody1 == row.mBody1? row.mNormal : -row.mNormal;
+								++refinements;
 								continue;
 							}
 						}
@@ -3046,6 +3087,7 @@ void PhysicsSystem::ResolveCCDVelocities(PhysicsUpdateContext *ioContext, Physic
 
 	if (ioStep->mSweepContacts.size() > held && ioStep->mSweepContacts.size() > 1)
 		QuickSort(ioStep->mSweepContacts.begin(), ioStep->mSweepContacts.end(), [](const SweepContact &a, const SweepContact &b) { return a.Key() < b.Key(); });
+	return refinements != num_impacts;
 }
 
 void PhysicsSystem::MoveCCDPositions(PhysicsUpdateContext::Step *ioStep, std::optional<float> inEventFraction)
@@ -3090,10 +3132,7 @@ void PhysicsSystem::ReleaseCCDWorkspace(PhysicsUpdateContext *ioContext, Physics
 	temp_allocator->Free(ioStep->mCCDBodies, ioStep->mCCDBodiesCapacity * sizeof(CCDBody));
 	ioStep->mCCDBodies = nullptr;
 	ioStep->mCCDBodiesCapacity = 0;
-	ioStep->mDormantCCDBodies = Array<CCDBody>();
-	ioStep->mNumCCDBodies = 0;
-	ioStep->mNextCCDBody = 0;
-	ioStep->mMinBodyMotion = ioStep->mMaxBodyMotion = Vec3::sZero();
+	ioStep->ResetCasts();
 }
 
 void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep)

@@ -131,6 +131,7 @@ public:
 			Vec3 mNormal, mIncoming, mImpulse;
 			ContactSettings mSettings;
 			float mNormalBias, mLastSpeed, mLastImpulse;
+			Vec3 mMotionNormal = mNormal; ///< Latest separating plane for the remaining linear displacement
 			SubShapeIDPair Key() const
 			{
 				return mBody1 < mBody2? SubShapeIDPair(mBody1, mShape1, mBody2, mShape2) : SubShapeIDPair(mBody2, mShape2, mBody1, mShape1);
@@ -152,6 +153,13 @@ public:
 		Array<BodyID>		mSweepImpacts;											///< Dynamic endpoints hit earlier in this substep
 		float				mSweepRemaining = 0.0f;									///< Duration of the recast trajectories
 		bool				mCheckDormantCCD = false;								///< The world may have sleeping continuous targets for this step
+		void				ResetCasts()
+		{
+			mDormantCCDBodies.clear();
+			mNumCCDBodies = 0;
+			mNextCCDBody = 0;
+			mMinBodyMotion = mMaxBodyMotion = Vec3::sZero();
+		}
 		uint32				GetCCDCount() const { return mNumCCDBodies.load(memory_order_relaxed) + uint32(mDormantCCDBodies.size()); }
 		CCDBody &			GetCCD(uint32 inIndex)
 		{

@@ -380,6 +380,32 @@ TEST_SUITE("MotionQualityLinearCastTests")
 		CHECK_APPROX_EQUAL(box2.GetLinearVelocity(), new_velocity);
 		CHECK_APPROX_EQUAL(box2.GetAngularVelocity(), Vec3::sZero());
 	}
+	TEST_CASE("GlancingSphereRecastAgainstFlatFace")
+	{
+		PhysicsTestContext context(0.02f, 1);
+		context.ZeroGravity();
+		PhysicsSettings settings = context.GetSystem()->GetPhysicsSettings();
+		settings.mPenetrationSlop = 0.002f;
+		settings.mLinearCastThreshold = 0.5f;
+		context.GetSystem()->SetPhysicsSettings(settings);
+
+		// The first cast returns a slightly tilted normal. The recast at contact
+		// sees the flat face and must preserve travel along it without tunneling.
+		Body &ball = context.CreateSphere(RVec3(-27.493105f, 4.7800045f, 30.626583f), 0.5f,
+			EMotionType::Dynamic, EMotionQuality::LinearCast, Layers::MOVING);
+		Body &wall = context.CreateBody(new BoxShapeSettings(Vec3(2, 0.5f, 2), 0.0f),
+			RVec3(-28.479074f, 4.4313803f, 33.150002f), Quat::sIdentity(), EMotionType::Static,
+			EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
+		ball.SetFriction(0.04f);
+		wall.SetFriction(0.04f);
+		ball.SetLinearVelocity(Vec3(3.4397137f, -12.0f, 2.7437875f));
+		const auto error = context.SimulateSingleStep();
+		CHECK(uint32(error) == uint32(EPhysicsUpdateError::None));
+		CHECK_APPROX_EQUAL(ball.GetPosition().GetZ(), wall.GetPosition().GetZ() - 2.5f, settings.mPenetrationSlop);
+		CHECK(ball.GetPosition().GetY() < 4.55f);
+		CHECK(ball.GetPosition().GetX() > -27.43f);
+	}
+
 	TEST_CASE("OffCenterLinearCastImpactOnHingedCompound")
 	{
 		float travel[2] = {};

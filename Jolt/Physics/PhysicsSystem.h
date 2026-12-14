@@ -299,7 +299,7 @@ private:
 	std::optional<uint32>		GetResidentSweepIsland(const PhysicsUpdateContext::Step &inStep, const Body &inBody) const;
 	void						PublishSweepContacts(PhysicsUpdateContext &ioContext, PhysicsUpdateContext::Step &ioStep);
 	bool						SolveSweepIslandConstraints(PhysicsUpdateContext &ioContext, PhysicsUpdateContext::Step &ioStep, size_t inFirstImpact);
-	void						ResolveCCDVelocities(PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep, float inEventFraction);
+	bool						ResolveCCDVelocities(PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep, float inEventFraction);
 	void						MoveCCDPositions(PhysicsUpdateContext::Step *ioStep, std::optional<float> inEventFraction = {});
 	void						ReleaseCCDWorkspace(PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep);
 	void						JobIntegrateVelocity(const PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep);
