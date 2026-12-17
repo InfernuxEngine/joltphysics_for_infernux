@@ -130,6 +130,10 @@ public:
 	/// callbacks are triggered) and resolving the sub shape ID against both the old and new shape to see if they still refer to the same child shape.
 	virtual void			OnContactPersisted([[maybe_unused]] const Body &inBody1, [[maybe_unused]] const Body &inBody2, [[maybe_unused]] const ContactManifold &inManifold, [[maybe_unused]] ContactSettings &ioSettings) { /* Do nothing */ }
 
+	/// Fast path for cached manifolds when full contact-point reconstruction is not required.
+	/// Return true when ioSettings has been populated and OnContactPersisted can be skipped.
+	virtual bool			OnCachedContactSettings([[maybe_unused]] const Body &inBody1, [[maybe_unused]] const SubShapeID &inSubShapeID1, [[maybe_unused]] const Body &inBody2, [[maybe_unused]] const SubShapeID &inSubShapeID2, [[maybe_unused]] ContactSettings &ioSettings) { return false; }
+
 	/// Opt in to read-only collision-step reports for this Update. This does not keep an idle simulation active.
 	virtual bool WantsContactStepReports() const noexcept { return false; }
 

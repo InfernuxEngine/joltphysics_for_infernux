@@ -925,7 +925,9 @@ void ContactConstraintManager::TemplatedGetContactsFromCache(ContactAllocator &i
 		Vec3 world_space_normal = transform_body2.Multiply3x3(Vec3::sLoadFloat3Unsafe(output_cm->mContactNormal)).Normalized();
 
 		// Call contact listener to update settings
-		if (mContactListener != nullptr)
+		if (mContactListener != nullptr &&
+			(mContactListener->WantsContactStepReports() ||
+			 !mContactListener->OnCachedContactSettings(inBody1, input_key.GetSubShapeID1(), inBody2, input_key.GetSubShapeID2(), settings)))
 		{
 			// Convert constraint to manifold structure for callback
 			ContactManifold manifold;
@@ -1089,7 +1091,7 @@ void ContactConstraintManager::GetContactsFromCache(ContactAllocator &ioContactA
 	float bounded_motion = 0.0f;
 	const float allowed_motion = min(mPhysicsSettings.mBodyPairCacheMaxPointMotion,
 		body1->IsSensor() || body2->IsSensor()? cDefaultCollisionTolerance
-			: min(mPhysicsSettings.mPenetrationSlop,mPhysicsSettings.mSpeculativeContactDistance));
+			: mPhysicsSettings.mSpeculativeContactDistance);
 	if (!stationary_pair)
 	{
 		const auto radius = [](const Body &body) {
@@ -2046,7 +2048,7 @@ void ContactConstraintManager::GetAppliedContactImpulses(Array<AppliedContactImp
 }
 
 template <EMotionType Type1, EMotionType Type2>
-bool ContactConstraintManager::sSolvePositionConstraint(ContactConstraintBase &ioConstraint, Body &ioBody1, Body &ioBody2, const PhysicsSettings &inSettings, const ManifoldCache &inManifoldCache)
+bool ContactConstraintManager::sSolvePositionConstraint(ContactConstraintBase &ioConstraint, Body &ioBody1, Body &ioBody2, const PhysicsSettings &inSettings, const ManifoldCache &inManifoldCache, float inStepDeltaTime)
 {
 	ContactConstraint<Type1, Type2> &constraint = static_cast<ContactConstraint<Type1, Type2> &>(ioConstraint);
 	const CachedManifold &cached_manifold = inManifoldCache.FromHandle(constraint.mCachedManifoldHandle)->GetValue();
@@ -2058,6 +2060,11 @@ bool ContactConstraintManager::sSolvePositionConstraint(ContactConstraintBase &i
 	Vec3 ws_normal = constraint.GetWorldSpaceNormal();
 
 	bool any_impulse_applied = false;
+	const float effective_baumgarte = inSettings.mNumPositionSteps > 8
+		? inSettings.mBaumgarte * (8.0f / float(inSettings.mNumPositionSteps))
+		: inSettings.mBaumgarte;
+	const float max_depenetration_step = (inSettings.mMaxDepenetrationVelocity * inStepDeltaTime) /
+		float(max(1u, inSettings.mNumPositionSteps));
 
 	for (uint32 i = 0; i < constraint.mNumContactPoints; ++i)
 	{
@@ -2071,7 +2078,8 @@ bool ContactConstraintManager::sSolvePositionConstraint(ContactConstraintBase &i
 		// Calculate separation along the normal (negative if interpenetrating)
 		// Allow a little penetration by default (PhysicsSettings::mPenetrationSlop) to avoid jittering between contact/no-contact which wipes out the contact cache and warm start impulses
 		// Clamp penetration to a max PhysicsSettings::mMaxPenetrationDistance so that we don't apply a huge impulse if we're penetrating a lot
-		float separation = max(Vec3(p2 - p1).Dot(ws_normal) + inSettings.mPenetrationSlop, -inSettings.mMaxPenetrationDistance);
+		const float position_slop = inSettings.mPenetrationSlop;
+		float separation = max(Vec3(p2 - p1).Dot(ws_normal) + position_slop, -inSettings.mMaxPenetrationDistance);
 
 		// Only enforce constraint when separation < 0 (otherwise we're apart)
 		if (separation < 0.0f)
@@ -2090,15 +2098,16 @@ bool ContactConstraintManager::sSolvePositionConstraint(ContactConstraintBase &i
 				inv_i2 = Mat44::sZero();
 
 			// Calculate collision points relative to body
-			RVec3 p = 0.5_r * (p1 + p2);
+			RVec3 p = sGetSolverContactPoint<Type1, Type2>(p1, p2);
 			Vec3 r1 = Vec3(p - ioBody1.GetCenterOfMassPosition());
 			Vec3 r2 = Vec3(p - ioBody2.GetCenterOfMassPosition());
 
 			// Update constraint properties (bodies may have moved)
 			wcp.mNonPenetrationConstraint.CalculateConstraintProperties(constraint.mInvMass1, inv_i1, r1, constraint.mInvMass2, inv_i2, r2, ws_normal);
 
-			// Solve position errors
-			if (wcp.mNonPenetrationConstraint.SolvePositionConstraint(ioBody1, constraint.mInvMass1, ioBody2, constraint.mInvMass2, ws_normal, separation, inSettings.mBaumgarte))
+			// Bound positional recovery rate by mMaxDepenetrationVelocity across position steps
+			const float target_separation = max(effective_baumgarte * separation, -max_depenetration_step);
+			if (wcp.mNonPenetrationConstraint.SolvePositionConstraint(ioBody1, constraint.mInvMass1, ioBody2, constraint.mInvMass2, ws_normal, target_separation, 1.0f))
 				any_impulse_applied = true;
 		}
 	}
@@ -2111,7 +2120,7 @@ bool ContactConstraintManager::SolvePositionConstraints(const uint32 *inContactI
 	JPH_PROFILE_FUNCTION();
 
 	// Build dispatch table
-	using DispatchFunc = bool (*)(ContactConstraintBase &, Body &, Body &, const PhysicsSettings &, const ManifoldCache &);
+	using DispatchFunc = bool (*)(ContactConstraintBase &, Body &, Body &, const PhysicsSettings &, const ManifoldCache &, float);
 	static const DispatchFunc table[3][3] = {
 		{
 			nullptr, // Static vs static doesn't exist
@@ -2134,6 +2143,7 @@ bool ContactConstraintManager::SolvePositionConstraints(const uint32 *inContactI
 		return false;
 
 	bool any_impulse_applied = false;
+	const float step_delta_time = mUpdateContext->mStepDeltaTime;
 
 	ContactConstraintBase *next_constraint = mContactRows[*inContactIndexBegin];
 	for (const uint32 *next_contact_index = inContactIndexBegin + 1; next_constraint != nullptr; ++next_contact_index)
@@ -2152,7 +2162,7 @@ bool ContactConstraintManager::SolvePositionConstraints(const uint32 *inContactI
 		Body &body2 = *constraint.mBody2;
 
 		// Dispatch to the correct templated form
-		any_impulse_applied |= table[(int)body1.GetMotionType()][(int)body2.GetMotionType()](constraint, body1, body2, mPhysicsSettings, *mWriteCache);
+		any_impulse_applied |= table[(int)body1.GetMotionType()][(int)body2.GetMotionType()](constraint, body1, body2, mPhysicsSettings, *mWriteCache, step_delta_time);
 	}
 
 	return any_impulse_applied;

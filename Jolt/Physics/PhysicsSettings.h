@@ -64,6 +64,9 @@ struct PhysicsSettings
 	/// Maximum distance to correct in a single iteration when solving position constraints (unit: meters)
 	float		mMaxPenetrationDistance = 0.2f;
 
+	/// Maximum separation velocity (m/s) for resolving static penetration.
+	float		mMaxDepenetrationVelocity = 10.0f;
+
 	/// Maximum point motion permitted when reusing a body-pair collision result
 	/// (meters). Translation and rotation share this budget; contact slop and
 	/// speculative distance further limit it. Body sensors use collision tolerance.

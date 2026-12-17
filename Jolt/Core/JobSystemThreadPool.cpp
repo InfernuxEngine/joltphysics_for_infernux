@@ -316,8 +316,28 @@ void JobSystemThreadPool::ThreadMain(int inThreadIndex)
 
 	while (!mQuit)
 	{
-		// Wait for jobs
-		mSemaphore.Acquire();
+		// Spin briefly before parking to handle jobs queued between physics stages.
+		bool found_work = (head != mTail.load(memory_order_acquire));
+		if (!found_work)
+		{
+			for (int spin = 0; spin < 64; ++spin)
+			{
+#if defined(JPH_CPU_X86)
+				_mm_pause();
+#elif defined(JPH_CPU_ARM) && defined(JPH_COMPILER_MSVC)
+				__yield();
+#else
+				std::this_thread::yield();
+#endif
+				if (head != mTail.load(memory_order_acquire) || mQuit.load(memory_order_relaxed))
+				{
+					found_work = true;
+					break;
+				}
+			}
+		}
+		if (!found_work)
+			mSemaphore.Acquire();
 
 		{
 			JPH_PROFILE("Executing Jobs");
